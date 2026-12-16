@@ -2,19 +2,29 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-修订号 **2026-10-18.3**：支持自定义 **UDP** 端口，可按任意顺序与 Trojan 共存。Hysteria 代理外层是 UDP/QUIC；转发 TCP 网站流量时，外层也不会改成 TCP。普通 HTTPS 页面使用独立的 TCP 监听。
+修订号 **2026-12-16.1**：支持自定义 **UDP** 端口，可按任意顺序与 Trojan 共存。Hysteria 代理外层是 UDP/QUIC；转发 TCP 网站流量时，外层也不会改成 TCP。普通 HTTPS 页面使用独立的 TCP 监听。
 
 ## 一键安装
 
-将 `--domain` 对应的 A 记录指向 VM 公网 IPv4，放行 **TCP 80（证书签发/续期）和所选 UDP 端口**。GCP 规则必须匹配 VM 的 VPC、网络标记或服务账号；主机防火墙开启时也需放行。不要留下错误 AAAA 记录或启用域名 CDN 代理。
+将域名 A 记录指向 VM，放行 TCP 80 和 UDP 443。替换域名、邮箱及示例密码。
 
 ```bash
-sudo bash -c 'bash <(curl -fsSL --proto "=https" --tlsv1.2 \
-  https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/install.sh) install \
-  --domain hy2.example.com \
-  --email you@example.com \
-  --port 8443'
+curl -fsSL https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/install.sh | sudo bash -s -- hy2.example.com you@example.com --add-pass "001234,abc789"
 ```
+
+`--add-pass` 接受一个或多个旧密码，用英文逗号分隔。新装会额外生成 16 位随机密码，省略参数则只生成随机密码。自定义端口可在末尾加 `--port 8443`，同时放行 UDP 8443。
+
+### 追加密码和查看二维码
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/install.sh | sudo bash -s -- add-password --add-pass "xyz789"
+```
+
+将 `add-password --add-pass "xyz789"` 换成 `passwords` 可刷新全部链接和二维码。每个密码都有独立的 PNG，汇总文件为 `/root/hysteria2-域名.txt`，权限 600。导入多个密码可用 `--password-file /root/旧密码文件`，每行一个，文件权限设为 600。`--add-pass` 明文参数可能出现在命令历史和进程列表中。重复执行简写命令会追加去重，省略密码时只刷新二维码。
+
+`add-password` 自动备份、去重，服务启动失败时尝试恢复原配置。重装本安装器管理的服务时省略密码会沿用列表，显式传入会用导入的密码和新随机密码替换列表。
+
+单密码保存在 `/etc/hysteria/config.yaml`。首次追加时会重启运行中的服务并改用[官方命令认证](https://v2.hysteria.network/docs/advanced/Full-Server-Config/#command-authentication)，客户端沿用纯密码。多密码保存在 `/etc/hysteria/passwords.txt`，每行一个，新认证立即读取。认证参数会短暂出现在本机认证进程的命令行中。
 
 不指定端口时使用 UDP 443；域名/邮箱缺失时询问；默认随机生成 16 位密码。建议使用带 systemd 的标准 Debian/Ubuntu VM，系统软件源需提供 lego、openssl、python3、curl、iproute2、util-linux 和二维码依赖。核心及基础服务由 Hysteria 官方安装器提供。
 
@@ -54,28 +64,12 @@ sudo bash install.sh install \
 | `--domain` / `--email` | 必填，未提供时询问。 |
 | `--port` | UDP 代理端口，默认 443。 |
 | `--https-port` | 可选 TCP HTTPS 页面，默认 0（关闭）；不允许 TCP 80。 |
-| `--password-stdin` | 从标准输入读取原密码；12–128 位字母、数字、点、下划线、短横线；空值会拒绝。 |
+| `--password-stdin` | 从标准输入读取原密码；6–128 位字母、数字、点、下划线、短横线；空值会拒绝。 |
 | `--version v2.x.y` | 指定 Hysteria 2 正式版。 |
 | `--no-masquerade` | 不创建静态页面。 |
 | `--yes` | 确认覆盖此协议已有配置。 |
 
-换 VM 时，保留域名/SNI、UDP 端口和密码，把 A 记录改到新 VM 并申请有效证书，客户端通常无需改配置；DNS 缓存和重连仍可能导致中断。不传原密码的重新安装会生成新密码。
-
-```bash
-sudo bash -c '
-set -e
-IFS= read -r -s -p "原 Hysteria 密码: " hy2_password
-printf "\n"
-[[ -n "$hy2_password" ]] || exit 1
-printf "%s\n" "$hy2_password" |
-  bash <(curl -fsSL --proto "=https" --tlsv1.2 \
-    https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/install.sh) install \
-    --domain hy2.example.com \
-    --email you@example.com \
-    --port 8443 \
-    --password-stdin
-'
-```
+换 VM 时，保留域名/SNI、UDP 端口和密码，把 A 记录改到新 VM 并申请有效证书，客户端通常无需改配置；DNS 缓存和重连仍可能导致中断。
 
 ## 证书与自动续期
 
@@ -148,6 +142,6 @@ sudo env HYSTERIA_TEST_SYSTEMD=1 bash test_service_systemd.sh
 
 配置现有网站，让 `http://你的域名/.well-known/acme-challenge/TOKEN` 对应 `/实际网站目录/.well-known/acme-challenge/TOKEN`，然后在安装命令中增加 `--acme-webroot /实际网站目录`。目录必须存在且为绝对路径；脚本不会猜测 `/var/www/html`、修改网站配置或停止网站。公网 TCP 80 仍须放行。已有站点可能重定向或拒绝新域名，不能仅凭目录存在就认定可用。
 
-签发和以后自动续期都会使用此目录，不能安装后删除验证路径。仅新建的公开验证文件使用可读权限，不修改已有网站目录权限；ACME 账号和私钥仍保存在私有目录。`update` 不会改证书模式；更改模式需重新安装，要保留客户端配置时必须传入原密码。
+签发和以后自动续期都会使用此目录，不能安装后删除验证路径。仅新建的公开验证文件使用可读权限，不修改已有网站目录权限；ACME 账号和私钥仍保存在私有目录。`update` 不会改证书模式；更改模式需重新安装。已有本安装器的状态文件时，省略密码即可沿用原列表。
 
 参考[已有网站与失败重试说明](https://github.com/sxmad/mofatizi-installer/blob/main/README.zh-CN.md#tcp-80-已有网站时)。不要只临时停止 Web 服务完成安装，否则以后自动续期仍会遇到端口冲突。

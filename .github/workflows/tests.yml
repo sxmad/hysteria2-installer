@@ -29,6 +29,7 @@ jobs:
       - name: Recovery policy and lifecycle regressions
         run: |
           python3 test_service_policy.py
+          python3 test_passwords.py
           python3 test_coexist.py
           python3 test_webroot.py
       - name: Real Hysteria TLS authentication and forwarding

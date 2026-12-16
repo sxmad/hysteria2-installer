@@ -2,21 +2,31 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-Hysteria 2 installer for Google Cloud VMs and Shadowrocket. Revision **2026-10-18.3** supports custom **UDP** ports and coexistence with Trojan in either installation order.
+Hysteria 2 installer for Google Cloud VMs and Shadowrocket. Revision **2026-12-16.1** supports custom **UDP** ports and coexistence with Trojan in either installation order.
 
 Hysteria proxy transport is QUIC over UDP. Forwarding a TCP website connection through Hysteria does not change the outer transport to TCP. Optional ordinary HTTPS masquerading is a separate TCP listener.
 
 ## Install
 
-Point the exact `--domain` A record at the VM public IPv4. Allow inbound **TCP 80** for certificate issuance/renewal and the selected **UDP proxy port** in both GCP and any active host firewall. Match the VM's VPC and target tag/service account. Do not leave an incorrect AAAA record or enable a domain CDN proxy.
+Point your domain A record at the VM. Allow TCP 80 and UDP 443. Replace the domain, email and example passwords.
 
 ```bash
-sudo bash -c 'bash <(curl -fsSL --proto "=https" --tlsv1.2 \
-  https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/install.sh) install \
-  --domain hy2.example.com \
-  --email you@example.com \
-  --port 8443'
+curl -fsSL https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/install.sh | sudo bash -s -- hy2.example.com you@example.com --add-pass "001234,abc789"
 ```
+
+Supply comma-separated passwords with `--add-pass`. A fresh install adds one new 16-character random password. Omit the option for a random password alone. For a custom port append `--port 8443` and allow UDP 8443.
+
+### Add passwords and display QR codes
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/install.sh | sudo bash -s -- add-password --add-pass "xyz789"
+```
+
+Change `add-password --add-pass "xyz789"` to `passwords` to refresh all URIs and QR codes. Each password gets a separate PNG. The text export is `/root/hysteria2-DOMAIN.txt` (mode 600). To import multiple passwords use `--password-file /root/passwords`, one per line, mode 600. Command-line passwords may appear in shell history and process listings. Repeating the short command adds missing entries or refreshes QR codes when no passwords are given.
+
+`add-password` backs up the current config, skips duplicates and attempts rollback on startup failure. Managed reinstalls reuse the list when credentials are omitted. Explicit input replaces the list with imported passwords plus a random one.
+
+A single password lives in `/etc/hysteria/config.yaml`. The first addition restarts an active service to switch to [command authentication](https://v2.hysteria.network/docs/advanced/Full-Server-Config/#command-authentication). Clients keep using plain passwords. Edit `/etc/hysteria/passwords.txt`, one per line. Each authentication reads the latest list. The authentication payload briefly appears in the local helper process arguments.
 
 Omit `--port` for UDP 443. Missing domain/email values are prompted; neither has a default. A random 16-character password is generated. Prefer a standard Debian/Ubuntu VM with systemd; `lego`, `openssl`, `python3`, `curl`, `iproute2`, `util-linux` and QR dependencies must be available from the OS repositories. The official Hysteria installer supplies the core and service.
 
@@ -64,29 +74,13 @@ The page is then `https://hy2.example.com:9443/`. `--no-masquerade` omits the pa
 | `--domain DOMAIN`, `--email EMAIL` | Required identity, prompted when omitted. |
 | `--port PORT` | UDP proxy port, default 443. |
 | `--https-port PORT` | Optional TCP HTTPS page; 0 disables it. Default 0; TCP 80 is reserved. |
-| `--password-stdin` | Read the original/custom password, 12–128 letters, digits, `.`, `_`, `-`. Empty input is rejected. |
+| `--password-stdin` | Read the original/custom password, 6–128 letters, digits, `.`, `_`, `-`. Empty input is rejected. |
 | `--version v2.x.y` | Request a specific stable Hysteria 2 core. |
 | `--no-masquerade` | Omit the local HTTP/3/HTTPS page. |
 | `--yes` | Confirm replacement of this protocol's existing config. |
 | `--help` | Show help. |
 
-Without `--password-stdin`, reinstalling generates a new password. The unified installer skips existing configurations unless `--reinstall` is supplied. To move VMs without editing client configuration, keep domain/SNI, UDP port and password, point the A record to the new VM, and obtain a valid certificate. DNS caching/reconnection can cause an interruption.
-
-```bash
-sudo bash -c '
-set -e
-IFS= read -r -s -p "Original Hysteria password: " hy2_password
-printf "\n"
-[[ -n "$hy2_password" ]] || exit 1
-printf "%s\n" "$hy2_password" |
-  bash <(curl -fsSL --proto "=https" --tlsv1.2 \
-    https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/install.sh) install \
-    --domain hy2.example.com \
-    --email you@example.com \
-    --port 8443 \
-    --password-stdin
-'
-```
+The unified installer skips existing configurations unless `--reinstall` is supplied. To move VMs without editing client configuration, keep domain/SNI, UDP port and password, point the A record to the new VM, and obtain a valid certificate. DNS caching/reconnection can cause an interruption.
 
 ## Certificates and renewal
 
@@ -174,7 +168,7 @@ sudo ss -ltnp 'sport = :80'
 
 Add `--acme-webroot /actual/website/root` to the install command only after the existing HTTP server serves `http://YOUR_DOMAIN/.well-known/acme-challenge/TOKEN` from `/actual/website/root/.well-known/acme-challenge/TOKEN`. The path must be an existing absolute directory; the installer does not guess `/var/www/html`, reconfigure a web server, or stop it. Public TCP 80 is still required. An existing virtual host can redirect or reject a new hostname, so an existing directory alone is insufficient.
 
-This mode is saved in the generated renewal script. Keep that directory, HTTP route and permissions working for future renewal. Only new public challenge files/directories use readable permissions; existing website permissions are not changed. ACME account/private key storage remains private. `update` does not retrofit certificate options; a configured reinstall is needed to change the certificate mode, with the original password if keeping clients unchanged.
+This mode is saved in the generated renewal script. Keep that directory, HTTP route and permissions working for future renewal. Only new public challenge files/directories use readable permissions; existing website permissions are not changed. ACME account/private key storage remains private. `update` does not retrofit certificate options; reinstall to change certificate mode. Omit password options to keep the list on a managed installation.
 
 See the [existing HTTP server and recovery guide](https://github.com/sxmad/mofatizi-installer#existing-http-server-on-port-80) for an Nginx example and recovery after an incomplete install. Do not temporarily stop a web server merely to pass installation: unattended renewal would hit the same conflict later.
 

@@ -90,7 +90,6 @@ TEST_HTTPS_TARGET="https://localhost:${FIXTURE_PORT}/generate_204"
 python3 - "${INSTALLER}" "${TEST_TMP}/installer-functions.sh" <<'PY'
 import pathlib, sys
 source = pathlib.Path(sys.argv[1]).read_text()
-source = source.replace('main "$@"', '# CLI entrypoint disabled for integration test')
 source = source.replace('/usr/local/bin/hysteria', '${HYSTERIA_TEST_BINARY}')
 source = source.replace('https://www.google.com/generate_204',
                         '${TEST_HTTPS_TARGET}')

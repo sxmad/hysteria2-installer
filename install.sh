@@ -5,10 +5,13 @@ IFS=$'\n\t'
 umask 077
 
 readonly SCRIPT_NAME="hysteria2-installer"
-readonly SCRIPT_VERSION="2026-10-18.3"
+readonly SCRIPT_VERSION="2026-12-16.1"
 readonly OFFICIAL_INSTALLER_URL="https://get.hy2.sh/"
 readonly CONFIG_DIR="/etc/hysteria"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.yaml"
+readonly AUTH_LIST="${CONFIG_DIR}/passwords.txt"
+readonly AUTH_COMMAND="${CONFIG_DIR}/verify-password"
+readonly AUTH_MARKER="# Managed by hysteria2-installer: password list"
 readonly SERVICE="hysteria-server.service"
 readonly SERVICE_DROPIN_DIR="/etc/systemd/system/${SERVICE}.d"
 readonly SERVICE_POLICY_FILE="${SERVICE_DROPIN_DIR}/20-hysteria2-installer.conf"
@@ -36,6 +39,12 @@ ACME_WEBROOT=""
 PORT="${DEFAULT_PORT}"
 PASSWORD=""
 PASSWORD_FROM_STDIN=0
+PASSWORD_FILE=""
+ADD_PASS=""
+SHORT_FORM=0
+UNATTENDED=0
+GENERATED_PASSWORD=""
+declare -a PASSWORDS=()
 NO_MASQUERADE=0
 HTTPS_PORT=0
 LEGO_BIN=""
@@ -43,7 +52,6 @@ CERT_CREATED=0
 RENEW_TIMER_WAS_ACTIVE=0
 YES=0
 VERSION=""
-QR_FILE=""
 LAST_SERVICE_INVOCATION_ID=""
 SERVICE_STARTED_AT=""
 
@@ -66,7 +74,10 @@ usage() {
 Hysteria 2 clean installer
 
 Usage:
+  install.sh DOMAIN EMAIL  [--add-pass OLD1,OLD2]
   install.sh [install] [options]
+  install.sh add-password [--add-pass LIST | --password-file PATH | --password-stdin]
+  install.sh passwords [--domain DOMAIN]    Refresh connection links and QR codes
   install.sh update [--version v2.x.y]
   install.sh uninstall [--yes]
   install.sh start | stop | restart | status
@@ -78,7 +89,11 @@ Install options:
   --port PORT           Hysteria UDP port (1-65535; default: 443)
   --https-port PORT      Optional TCP HTTPS page (default: disabled)
                         Certificate issuance/renewal always uses TCP 80
-  --password-stdin      Read a custom 12-128-character password from stdin (default: random 16)
+  --add-pass LIST       Comma-separated passwords (6-128 characters each)
+  --non-interactive     Exit instead of waiting for input (automatic in short form)
+  --password-stdin      Read one password from stdin (6-128 URL-safe characters)
+  --password-file PATH  Import one password per line
+                        Install also creates a random 16-character password
   --no-masquerade       Do not create the local static masquerade page
   --version VERSION     Install a specific Hysteria version
   --yes                 Do not ask before replacing an existing config
@@ -148,6 +163,13 @@ install_prerequisites() {
 
 parse_args() {
   local arg
+  if (($# >= 2)) && [[ "$1" == *.* && "$1" != -* && "$2" == *@* ]]; then
+    DOMAIN="${1,,}"
+    EMAIL="$2"
+    SHORT_FORM=1
+    UNATTENDED=1
+    shift 2
+  fi
   while (($#)); do
     arg="$1"
     case "${arg}" in
@@ -160,7 +182,7 @@ parse_args() {
       uninstall|remove)
         ACTION="uninstall"
         ;;
-      start|stop|restart|status)
+      add-password|passwords|start|stop|restart|status)
         ACTION="${arg}"
         ;;
       --domain)
@@ -181,6 +203,18 @@ parse_args() {
       --port)
         (($# >= 2)) || die "--port 需要参数。"
         PORT="$2"
+        shift
+        ;;
+      --non-interactive) UNATTENDED=1 ;;
+      --add-pass)
+        (($# >= 2)) && [[ -n "$2" && "$2" != ,* && "$2" != *, && "$2" != *,,* &&
+          "$2" != *$'\n'* && "$2" != *$'\r'* ]] || die "--add-pass 需要英文逗号分隔的非空密码。"
+        ADD_PASS+="${ADD_PASS:+,}$2"
+        shift
+        ;;
+      --password-file)
+        (($# >= 2)) && [[ -n "$2" ]] || die "--password-file 需要文件路径。"
+        PASSWORD_FILE="$2"
         shift
         ;;
       --password-stdin)
@@ -216,6 +250,7 @@ parse_args() {
 
 collect_install_identity() {
   [[ -n "${DOMAIN}" && -n "${EMAIL}" ]] && return 0
+  (( ! UNATTENDED )) || die "请同时提供域名和邮箱。"
   local input_fd=0
   # A password pipe is reserved for the password. Missing identity fields
   # must come from the terminal, never from that pipe.
@@ -253,19 +288,7 @@ validate_install_inputs() {
   validate_ports
   validate_version
 
-  if ((PASSWORD_FROM_STDIN)); then
-    if ! IFS= read -r PASSWORD && [[ -z "${PASSWORD}" ]]; then
-      die "未从标准输入读取到密码，已取消。"
-    fi
-    [[ -n "${PASSWORD}" ]] || die "指定的密码不能为空；已取消，未生成替代密码。"
-  fi
-  if [[ -z "${PASSWORD}" ]]; then
-    # 12 random bytes produce 16 URL-safe Base64 characters (96 bits).
-    PASSWORD="$(openssl rand -base64 12 | tr '+/' '-_')"
-  fi
-  if [[ ! "${PASSWORD}" =~ ^[A-Za-z0-9._-]{12,128}$ ]]; then
-    die "密码必须为 12-128 位，只能包含字母、数字、点、下划线或短横线；自动生成的密码为 16 位。"
-  fi
+  collect_passwords
 }
 
 validate_version() {
@@ -278,6 +301,7 @@ is_valid_domain() {
   local name="$1"
   local label
   local labels=()
+  [[ "$name" != *$'\n'* && "$name" != *$'\r'* ]] || return 1
   [[ "${name}" != .* && "${name}" != *. && "${name}" != *..* ]] || return 1
   ((${#name} <= 220)) || return 1
   IFS='.' read -r -a labels <<<"${name}"
@@ -441,6 +465,10 @@ backup_config() {
   local backup
   backup="$(mktemp "${BACKUP_DIR}/config-XXXXXXXX.yaml")"
   cp -p "${CONFIG_FILE}" "${backup}"
+  if uses_password_list; then
+    cp -p -- "$AUTH_LIST" "$backup.passwords"
+    cp -p -- "$AUTH_COMMAND" "$backup.verify-password"
+  fi
   info "已备份现有配置：${backup}"
 }
 
@@ -562,7 +590,7 @@ obtain_certificate_locked() {
     fi
     status=0
     if [[ "${acme_action}" == renew ]]; then
-      run_lego --path "${LEGO_DIR}" --domains "${DOMAIN}" --http renew --days 30 >"${log}" 2>&1 || status=$?
+      run_lego --path "${LEGO_DIR}" --email "${EMAIL}" --domains "${DOMAIN}" --http renew --days 30 >"${log}" 2>&1 || status=$?
     else
       run_lego --accept-tos --path "${LEGO_DIR}" --email "${EMAIL}" \
         --domains "${DOMAIN}" --http run >"${log}" 2>&1 || status=$?
@@ -593,7 +621,9 @@ obtain_certificate_locked() {
       die "证书申请连续失败 3 次，安装已中断。"
     fi
     local answer
-    if [[ -t 0 ]]; then
+    if ((UNATTENDED)) && grep -Eiq 'badNonce|temporar(il)?y unavailable|serverInternal|connection reset' "$log"; then
+      answer=1
+    elif (( ! UNATTENDED )) && [[ -t 0 ]]; then
       read -r -p "证书申请失败，请先检查并处理上面的错误。1. 重试  2. 中断: " answer || answer=2
     else
       answer=2
@@ -605,7 +635,7 @@ obtain_certificate_locked() {
 
 render_renewal_script() {
   printf '#!/usr/bin/env bash\nset -Eeuo pipefail\numask 077\n'
-  printf '%s=%q\n' domain "${DOMAIN}" lego_dir "${LEGO_DIR}" \
+  printf '%s=%q\n' domain "${DOMAIN}" email "${EMAIL}" lego_dir "${LEGO_DIR}" \
     cert_file "${CERT_FILE}" key_file "${KEY_FILE}" lego_bin "${LEGO_BIN}" \
     pending_file "${STATE_DIR}/certificate-reload.pending" \
     lock_file "${ACME_LOCK}" acme_webroot "${ACME_WEBROOT}"
@@ -635,7 +665,7 @@ if ! valid_pair 2592000; then
       mkdir -p -- "${acme_webroot}/.well-known/acme-challenge"
       http_args+=(--http.webroot "${acme_webroot}")
     fi
-    timeout 180s "${lego_bin}" --path "${lego_dir}" --domains "${domain}" "${http_args[@]}" renew --days 30
+    timeout 180s "${lego_bin}" --path "${lego_dir}" --email "${email}" --domains "${domain}" "${http_args[@]}" renew --days 30
   )
 fi
 valid_pair 0 || { echo 'hysteria-cert-renew: invalid certificate/key; keeping deployed files' >&2; exit 1; }
@@ -687,8 +717,14 @@ EOF
 }
 
 write_config() {
-  install -d -m 0755 "${CONFIG_DIR}"
-  local config_tmp
+  install -d -o root -g hysteria -m 0750 "${CONFIG_DIR}"
+  local config_tmp auth
+  if ((${#PASSWORDS[@]} > 1)); then
+    write_auth_files
+    auth="$(printf '  type: command\n  command: %s' "$AUTH_COMMAND")"
+  else
+    auth="$(printf "  type: password\n  password: '%s'" "$PASSWORD")"
+  fi
   config_tmp="$(mktemp "${CONFIG_DIR}/.config.yaml.XXXXXX")"
   if ! cat >"${config_tmp}" <<EOF
 listen: :${PORT}
@@ -698,8 +734,7 @@ tls:
   key: ${KEY_FILE}
 
 auth:
-  type: password
-  password: '${PASSWORD}'
+${auth}
 
 congestion:
   type: bbr
@@ -738,45 +773,311 @@ EOF
   fi
 }
 
-print_connection_info() {
-  local uri="hysteria2://${PASSWORD}@${DOMAIN}:${PORT}/?sni=${DOMAIN}#hy2"
-  QR_FILE="/root/hysteria2-${DOMAIN}.png"
-  printf 'Hysteria 2\nDomain: %s\nPort: %s\nPassword: %s\nSNI: %s\nURI: %s\n' \
-    "${DOMAIN}" "${PORT}" "${PASSWORD}" "${DOMAIN}" "${uri}" \
-    >"/root/hysteria2-${DOMAIN}.txt"
-  chmod 0600 "/root/hysteria2-${DOMAIN}.txt"
+# Recognize only this installer's plain-password and command blocks. Preserve
+# every other line, including TLS, port, masquerade and custom routing rules.
+auth_config() {
+  python3 - "$CONFIG_FILE" "$AUTH_COMMAND" "$AUTH_LIST" "$1" <<'PYAUTH'
+import pathlib, re, sys
+config, command, passwords, action = sys.argv[1:]
+text = pathlib.Path(config).read_text()
+blocks = list(re.finditer(r"^auth:[ \t]*\n(?:[ \t]+[^\n]*\n?)+", text, re.M))
+if len(blocks) != 1 or len(re.findall(r"^auth:", text, re.M)) != 1:
+    raise SystemExit("无法识别唯一的 auth 配置。")
+block = blocks[0]
+managed = f"auth:\n  type: command\n  command: {command}\n"
+if block.group().rstrip() == managed.rstrip():
+    if action == "read":
+        print(pathlib.Path(passwords).read_text(), end="")
+    else:
+        print(text, end="")
+else:
+    match = re.fullmatch(
+        r"""auth:\s+type:\s*password\s+password:\s*(['"]?)([a-zA-Z0-9._-]{6,128})\1\s*""",
+        block.group())
+    if not match:
+        raise SystemExit("仅支持安装器的 password 或已有多密码配置。")
+    if action == "read":
+        print(match[2])
+    else:
+        print(text[:block.start()] + managed + text[block.end():], end="")
+PYAUTH
+}
 
-  info ""
-  info "服务器安装、本机证书校验和 Hysteria 代理访问测试通过。"
-  warn "公网 UDP 入站及客户端连通性尚未验证，请在 Shadowrocket 中实际连接确认。"
-  info "域名: ${DOMAIN}"
-  info "端口: ${PORT}（UDP/QUIC；证书签发和续期需要 TCP 80）"
-  if (( ! NO_MASQUERADE && HTTPS_PORT > 0)); then
-    info "静态页: https://${DOMAIN}:${HTTPS_PORT}/（TCP HTTPS）"
-  elif (( ! NO_MASQUERADE )); then
-    info "静态页仅通过 HTTP/3 提供；未额外占用 TCP HTTPS 端口。"
+installed_passwords() {
+  check_auth_paths
+  auth_config read
+}
+
+uses_password_list() {
+  [[ -f "$CONFIG_FILE" ]] && grep -Fxq "  command: $AUTH_COMMAND" "$CONFIG_FILE"
+}
+
+check_auth_paths() {
+  [[ ! -L "$AUTH_COMMAND" && ! -L "$AUTH_LIST" ]] || die "认证文件不能是符号链接。"
+  if [[ -e "$AUTH_COMMAND" || -e "$AUTH_LIST" ]]; then
+    [[ -f "$AUTH_COMMAND" ]] && grep -Fxq "$AUTH_MARKER" "$AUTH_COMMAND" ||
+      die "检测到非本安装器管理的认证文件，请先检查 $AUTH_COMMAND 和 $AUTH_LIST。"
+    [[ ! -e "$AUTH_LIST" || -f "$AUTH_LIST" ]] || die "请检查 $AUTH_LIST。"
   fi
-  info "密码: ${PASSWORD}"
-  info "SNI: ${DOMAIN}"
-  info "Shadowrocket URI（可手动导入）:"
-  info "${uri}"
-  if command -v qrencode >/dev/null 2>&1; then
-    if printf '%s' "${uri}" | qrencode -o "${QR_FILE}" -m 1 -s 4; then
-      chmod 0600 "${QR_FILE}"
-      info "二维码 PNG 已保存：${QR_FILE}（权限 600）"
-      info "请直接放大下方终端二维码，用 Shadowrocket 扫描："
-      if ! printf '%s' "${uri}" | qrencode -t UTF8 -m 1; then
-        warn "终端二维码显示失败，但 PNG 和 URI 文件已保存。"
-      fi
-    else
-      warn "二维码 PNG 生成失败；URI 已保存到 /root/hysteria2-${DOMAIN}.txt。"
+}
+
+write_auth_files() (
+  check_auth_paths
+  local stage
+  stage="$(mktemp -d "$CONFIG_DIR/.auth.XXXXXXXX")"
+  trap 'rm -rf -- "$stage"' EXIT
+  cat >"$stage/verify-password" <<'AUTH'
+#!/bin/bash
+# Managed by hysteria2-installer: password list
+# Hysteria supplies peer address, authentication payload and transmit rate.
+set -eu
+export LC_ALL=C
+[[ $# == 3 && "$2" =~ ^[A-Za-z0-9._-]{6,128}$ ]] || exit 1
+index=0
+while IFS= read -r entry || [[ -n "$entry" ]]; do
+  ((index+=1))
+  if [[ "${entry%$'\r'}" == "$2" ]]; then
+    printf 'user-%d\n' "$index"
+    exit 0
+  fi
+done <"${0%/*}/passwords.txt"
+exit 1
+AUTH
+  printf '%s\n' "${PASSWORDS[@]}" >"$stage/passwords.txt"
+  chown root:hysteria "$stage/verify-password" "$stage/passwords.txt"
+  chmod 0750 "$stage/verify-password"
+  chmod 0640 "$stage/passwords.txt"
+  mv -f -- "$stage/verify-password" "$AUTH_COMMAND"
+  mv -f -- "$stage/passwords.txt" "$AUTH_LIST"
+)
+
+remove_auth_files() {
+  if [[ -f "$AUTH_COMMAND" && ! -L "$AUTH_COMMAND" ]] && grep -Fxq "$AUTH_MARKER" "$AUTH_COMMAND"; then
+    rm -f -- "$AUTH_COMMAND" "$AUTH_LIST"
+  fi
+}
+
+
+validate_passwords() {
+  local LC_ALL=C value
+  local -A seen=()
+  PASSWORDS=()
+  for value in "$@"; do
+    value="${value%$'\r'}"
+    [[ -n "$value" ]] || die "指定的密码不能为空，已取消。"
+    [[ "$value" =~ ^[A-Za-z0-9._-]{6,128}$ ]] || die "密码须为 6–128 位，只允许字母、数字、点、下划线和短横线。"
+    [[ -z "${seen[$value]:-}" ]] || continue
+    seen[$value]=1
+    PASSWORDS+=("$value")
+  done
+  ((${#PASSWORDS[@]})) || die "指定的密码不能为空，已取消。"
+  PASSWORD="${PASSWORDS[0]}"
+}
+
+read_password_file() {
+  local path="$1" contents=""
+  local -a lines=()
+  [[ -f "$path" && -r "$path" ]] || die "无法读取密码文件：$path"
+  if IFS= read -r -d '' contents <"$path"; then die "密码文件含有 NUL 字符。"; fi
+  mapfile -t lines <<<"${contents%$'\n'}"
+  validate_passwords "${lines[@]}"
+}
+
+collect_passwords() {
+  local value="" saved generate=1
+  PASSWORDS=()
+  [[ -z "$ADD_PASS" || ( -z "$PASSWORD_FILE" && "$PASSWORD_FROM_STDIN" == 0 ) ]] &&
+    [[ -z "$PASSWORD_FILE" || "$PASSWORD_FROM_STDIN" == 0 ]] ||
+    die "请只选择一种密码输入方式。"
+  if [[ -n "$PASSWORD_FILE" ]]; then
+    read_password_file "$PASSWORD_FILE"
+  elif ((PASSWORD_FROM_STDIN)); then
+    IFS= read -rs value || [[ -n "$value" ]] || die "未从标准输入读取到密码。"
+    validate_passwords "$value"
+  elif [[ -n "$ADD_PASS" ]]; then
+    local -a values
+    IFS=, read -ra values <<<"$ADD_PASS"
+    validate_passwords "${values[@]}"
+  fi
+  if [[ "$ACTION" == add-password ]]; then
+    ((${#PASSWORDS[@]})) || die "请用 --add-pass、--password-file 或 --password-stdin 提供密码。"
+    generate=0
+  elif ((${#PASSWORDS[@]} == 0)) && [[ -n "$PASSWORD" ]]; then
+    validate_passwords "$PASSWORD"
+    generate=0
+  elif ((${#PASSWORDS[@]} == 0)) && [[ -s "$CONFIG_FILE" && -f "$STATE_FILE" ]]; then
+    saved="$(installed_passwords)" || die "无法安全读取原密码，请检查 $CONFIG_FILE 或显式提供密码文件。"
+    mapfile -t PASSWORDS <<<"$saved"
+    validate_passwords "${PASSWORDS[@]}"
+    info "已沿用原配置中的 ${#PASSWORDS[@]} 个密码。"
+    generate=0
+  fi
+  # Keep the imported password first so existing clients and the self-test use it.
+  if ((generate)); then
+    GENERATED_PASSWORD="$(openssl rand -base64 12 | tr '+/' '-_')"
+    validate_passwords "${PASSWORDS[@]}" "$GENERATED_PASSWORD"
+  fi
+  for value in "${PASSWORDS[@]}"; do
+    if ((${#value} < 12)); then
+      warn "已接受短密码，建议仅用于迁移。新密码建议使用随机长密码。"
+      break
     fi
+  done
+}
+
+password_help() {
+  info "服务配置：$CONFIG_FILE"
+  if uses_password_list; then
+    info "密码文件（每行一个）：$AUTH_LIST"
   else
-    warn "未找到 qrencode，无法显示二维码；URI 已保存到 /root/hysteria2-${DOMAIN}.txt。"
+    info "密码位置：auth.password"
   fi
-  info ""
-  info "请保持 Google Cloud 防火墙放行 TCP 80 和 UDP ${PORT}。"
-  ((HTTPS_PORT == 0)) || info "另需放行静态页 TCP ${HTTPS_PORT}。"
+  info "配置中的密码数：${#PASSWORDS[@]}"
+  local script="${BASH_SOURCE[0]:-}" cached="$STATE_DIR/install.sh"
+  if [[ -f "$script" && ! "$script" -ef "$cached" ]]; then
+    install -d -m 0700 "$STATE_DIR"
+    install -m 0700 -- "$script" "$cached.tmp.$$"
+    mv -f -- "$cached.tmp.$$" "$cached"
+  fi
+  if [[ -f "$cached" && -f "$script" ]]; then
+    info "追加密码：sudo bash $cached add-password --add-pass 'newPass1,newPass2'"
+    info "刷新所有二维码：sudo bash $cached passwords"
+  else
+    info "追加密码：curl -fsSL https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/install.sh | sudo bash -s -- add-password --add-pass 'newPass1,newPass2'"
+    info "刷新二维码时将 add-password 及其参数换成 passwords。"
+  fi
+}
+
+restart_after_password_change() {
+  systemctl restart "$SERVICE" || return 1
+  local attempt
+  for ((attempt=0; attempt<10; attempt++)); do
+    sleep 1
+    if systemctl is-active --quiet "$SERVICE" && service_port_is_listening && service_tcp_port_is_listening; then return 0; fi
+  done
+  return 1
+}
+
+add_password() (
+  require_root
+  [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" && ! -L "$CONFIG_DIR" ]] || die "请检查已有服务配置 $CONFIG_FILE。"
+  collect_passwords
+  local existing active=0 backup work
+  local -a old=()
+  load_installed_ports
+  existing="$(installed_passwords)" || die "无法识别现有密码配置，已取消。"
+  mapfile -t old <<<"$existing"
+  validate_passwords "${old[@]}" "${PASSWORDS[@]}"
+  if [[ "$(printf '%s\n' "${PASSWORDS[@]}")" == "$existing" ]]; then
+    info "密码已存在，已跳过。"
+    show_passwords
+    return 0
+  fi
+  case "$(systemctl is-active "$SERVICE")" in
+    active) active=1 ;;
+    inactive) info "服务已停止，密码在下次启动时生效。" ;;
+    *) die "服务状态异常，请先检查 $SERVICE。" ;;
+  esac
+  work="$(mktemp -d "$CONFIG_DIR/.passwords.XXXXXXXX")"
+  trap 'rm -rf -- "$work"' EXIT
+  install -d -m 0700 "$BACKUP_DIR"
+  backup="$(mktemp -d "$BACKUP_DIR/passwords.XXXXXXXX")"
+  cp -p -- "$CONFIG_FILE" "$backup/"
+  info "已备份原配置到 $backup"
+  if uses_password_list; then
+    cp -p -- "$AUTH_LIST" "$AUTH_COMMAND" "$backup/"
+    # The command reads the list on each authentication. No restart required.
+    write_auth_files
+  else
+    auth_config convert >"$work/config.yaml"
+    chown root:hysteria "$work/config.yaml"
+    chmod 0640 "$work/config.yaml"
+    write_auth_files
+    mv -f -- "$work/config.yaml" "$CONFIG_FILE"
+    if ((active)) && ! restart_after_password_change; then
+      cp -p -- "$backup/config.yaml" "$work/old"
+      mv -f -- "$work/old" "$CONFIG_FILE"
+      remove_auth_files
+      restart_after_password_change || warn "请检查原服务：$SERVICE"
+      die "多密码认证启动失败，已恢复原配置。"
+    fi
+  fi
+  info "密码已添加。"
+  show_passwords
+)
+
+connection_uri() {
+  local value="${1:-$PASSWORD}" suffix="${2:-}"
+  printf 'hysteria2://%s@%s:%s/?sni=%s#hy2%s\n' "$value" "$DOMAIN" "$PORT" "$DOMAIN" "$suffix"
+}
+
+export_connections() {
+  local base="/root/hysteria2-$DOMAIN" uri value suffix png index=0
+  local out="$base.txt" temp title
+  temp="$(mktemp "$out.XXXXXXXX")"
+  printf 'Hysteria 2\nDomain: %s\nPort: %s (UDP)\nSNI: %s\n' "$DOMAIN" "$PORT" "$DOMAIN" >"$temp"
+  for value in "${PASSWORDS[@]}"; do
+    ((index+=1))
+    suffix=""
+    if ((index > 1)); then suffix="-$index"; fi
+    uri="$(connection_uri "$value" "$suffix")"
+    png="$base$suffix.png"
+    title="密码 $index"
+    if [[ "$value" == "$GENERATED_PASSWORD" ]]; then title+="（自动生成）"; fi
+    printf '\n%s\nPassword: %s\nURI: %s\n' "$title" "$value" "$uri" >>"$temp"
+    if [[ -t 1 ]]; then
+      printf '\n%s: %s\n%s\n' "$title" "$value" "$uri"
+      printf '%s' "$uri" | qrencode -t UTF8 -m 2 || warn "终端二维码显示失败。"
+    fi
+    rm -f -- "$png"
+    if printf '%s' "$uri" | qrencode -o "$png" -m 4 -s 6; then
+      chmod 0600 "$png"
+      info "$title 二维码：$png"
+    else
+      warn "二维码生成失败，可使用 $out 中的 URI。"
+    fi
+  done
+  # Remove obsolete numbered exports after a manual edit reduces the list.
+  for png in "$base"-[0-9]*.png; do
+    [[ -f "$png" ]] || continue
+    suffix="${png#"$base"-}"
+    suffix="${suffix%.png}"
+    if [[ "$suffix" =~ ^[1-9][0-9]{0,8}$ ]] && ((suffix > index)); then
+      rm -f -- "$png"
+    fi
+  done
+  mv -f -- "$temp" "$out"
+  info "全部密码和 Shadowrocket 链接：$out（权限 600）"
+  password_help
+}
+
+show_passwords() {
+  require_root
+  local saved
+  load_installed_ports
+  saved="$(installed_passwords)" || die "无法读取 $CONFIG_FILE。"
+  mapfile -t PASSWORDS <<<"$saved"
+  validate_passwords "${PASSWORDS[@]}"
+  if [[ -z "$DOMAIN" && -f "$STATE_FILE" ]]; then
+    DOMAIN="$(sed -n 's/^domain=//p' "$STATE_FILE" | head -n1)"
+  fi
+  if [[ -z "$DOMAIN" && -f "$RENEW_SCRIPT" ]]; then
+    DOMAIN="$(sed -n 's/^domain=//p' "$RENEW_SCRIPT" | head -n1)"
+  fi
+  if ! is_valid_domain "$DOMAIN"; then
+    password_help
+    warn "无法识别已安装域名，可用 passwords --domain 域名 重新生成链接和二维码。"
+    return 0
+  fi
+  export_connections
+}
+
+
+print_connection_info() {
+  info "Hysteria 2 本机自测通过，$DOMAIN UDP $PORT。"
+  info "请放行 TCP 80 和 UDP $PORT，并在 Shadowrocket 验证公网连接。"
+  if ((HTTPS_PORT > 0)); then info "静态页：https://$DOMAIN:$HTTPS_PORT/，请放行 TCP $HTTPS_PORT。"; fi
+  export_connections
 }
 
 select_selftest_port() {
@@ -1067,7 +1368,7 @@ wait_for_service_with_recovery() {
           warn "证书自动修复已达到 3 次上限；安装已中断。"
           return 1
         fi
-        if ! prompt_certificate_repair "$((repair_attempts + 1))"; then
+        if (( ! UNATTENDED )) && ! prompt_certificate_repair "$((repair_attempts + 1))"; then
           warn "已选择中断，未生成可用的连接二维码。"
           return 1
         fi
@@ -1156,7 +1457,7 @@ install_hysteria() {
   require_root
   info "安装器版本：${SCRIPT_VERSION}"
   collect_install_identity
-  install_prerequisites
+  install_prerequisites </dev/null
   require_command curl
   require_command openssl
   require_command systemctl
@@ -1168,10 +1469,12 @@ install_hysteria() {
   require_command timeout
   LEGO_BIN="$(command -v lego)"
   [[ -d /run/systemd/system ]] || die "此系统没有运行 systemd；请使用 Debian/Ubuntu/Rocky 等标准 VM 镜像。"
+  DOMAIN="${DOMAIN,,}"
   validate_install_inputs
 
   if [[ -f "${CONFIG_FILE}" && "${YES}" -ne 1 ]]; then
-    if ! read -r -p "已有 ${CONFIG_FILE}，备份后覆盖？[y/N] " answer; then
+    (( ! UNATTENDED )) || die "已存在配置，请用 add-password 追加，或确认备份后使用 --yes 重装。"
+    if ! read -r -p "已有 ${CONFIG_FILE}，备份后覆盖？[y/N] " answer </dev/tty; then
       die "已取消。"
     fi
     [[ "${answer}" =~ ^[Yy]$ ]] || die "已取消。"
@@ -1184,6 +1487,7 @@ install_hysteria() {
   check_port_available
   preflight_certificate
   check_service_policy_path
+  check_auth_paths
 
   backup_config
   local user_preexisted=1
@@ -1243,6 +1547,8 @@ install_hysteria() {
   fi
   systemctl enable --now "${RENEW_TIMER}" || warn "证书续期 timer 未启动，请检查 ${RENEW_TIMER}。"
   trap - EXIT
+  printf 'domain=%s\n' "$DOMAIN" >>"$STATE_FILE"
+  if ! uses_password_list; then remove_auth_files; fi
   print_connection_info
 }
 
@@ -1320,6 +1626,7 @@ uninstall_hysteria() {
   rm -f "${CERT_FILE}" "${KEY_FILE}"
   remove_service_policy
   systemctl daemon-reload
+  remove_auth_files
   rm -f "${CONFIG_FILE}"
   if ((home_owned)); then
     rm -rf "${HYSTERIA_HOME_DIR}"
@@ -1377,7 +1684,26 @@ wait_for_service_stable() {
 
 main() {
   parse_args "$@"
+  if [[ -n "$ADD_PASS" && "$ACTION" != install && "$ACTION" != add-password ]]; then
+    die "--add-pass 仅可用于安装或追加密码。"
+  fi
+  if ((EUID == 0)) && [[ "$ACTION" != status ]]; then
+    require_command flock
+    exec 7>"/run/${SCRIPT_NAME}.lock"
+    flock -n 7 || die "此协议已有管理操作正在执行。"
+  fi
+  if [[ "$ACTION" == install && -f "$CONFIG_FILE" && "$YES" == 0 ]]; then
+    if [[ -n "$ADD_PASS" ]]; then
+      ACTION=add-password
+      DOMAIN=""
+    elif ((SHORT_FORM)) && [[ -z "$PASSWORD_FILE" && "$PASSWORD_FROM_STDIN" == 0 ]]; then
+      ACTION=passwords
+      DOMAIN=""
+    fi
+  fi
   case "${ACTION}" in
+    add-password) add_password ;;
+    passwords) show_passwords ;;
     install) install_hysteria ;;
     update) update_hysteria ;;
     uninstall) uninstall_hysteria ;;
@@ -1386,4 +1712,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+  main "$@"
+fi

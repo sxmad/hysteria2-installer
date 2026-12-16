@@ -268,6 +268,7 @@ sed -e '/^main "\$@"/d' \
   -e "s|readonly CONFIG_DIR=\"/etc/hysteria\"|readonly CONFIG_DIR=\"${TEST_TMP}/config\"|" \
   -e "s|readonly HYSTERIA_HOME_DIR=\"/var/lib/hysteria\"|readonly HYSTERIA_HOME_DIR=\"${TEST_TMP}/home\"|" \
   -e "s|readonly STATE_DIR=\"/var/lib/hysteria2-installer\"|readonly STATE_DIR=\"${TEST_TMP}/state\"|" \
+  -e "s|^readonly ACME_LOCK=.*|readonly ACME_LOCK=\"${TEST_TMP}/acme.lock\"|" \
   -e 's|\[\[ -d /run/systemd/system \]\]|true|g' \
   "${INSTALLER}" >"${TEST_TMP}/workflow-installer.sh"
 mkdir -p "${TEST_TMP}/state"
@@ -286,6 +287,7 @@ write_renewal_service() { printf 'renewal\n' >>"${EVENTS}"; }
 quarantine_connection_artifacts() { :; }
 check_domain_resolution() { :; }
 check_port_available() { :; }
+port_in_use() { return 1; }
 backup_config() { :; }
 state_owns_directory() { return 1; }
 id() { return 0; }
