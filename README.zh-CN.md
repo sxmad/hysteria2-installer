@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/sxmad/hysteria2-installer/main/inst
 
 - **HY2** 的汇总文件为 `/root/hysteria2-域名.txt`。有多个密码时编辑 `/etc/hysteria/passwords.txt`，每行一个，下次认证时生效。只有一个密码时，编辑 `/etc/hysteria/config.yaml` 后执行 `sudo systemctl restart hysteria-server`。
 
-终端会显示每个密码的链接和二维码，PNG 与汇总文件保存在同一目录。手动修改后请刷新二维码。
+链接和二维码的节点备注只用绑定域名（如 `hk0.mofatizi.com`），不加协议、端口或用户编号。不同用户的 PNG 分开保存，手动修改配置后请刷新。
 
 ## 自检与维护
 

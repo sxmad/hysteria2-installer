@@ -5,7 +5,7 @@ IFS=$'\n\t'
 umask 077
 
 readonly SCRIPT_NAME="hysteria2-installer"
-readonly SCRIPT_VERSION="2026-12-16.4"
+readonly SCRIPT_VERSION="2026-12-19.1"
 readonly OFFICIAL_INSTALLER_URL="https://get.hy2.sh/"
 readonly CONFIG_DIR="/etc/hysteria"
 readonly CONFIG_FILE="${CONFIG_DIR}/config.yaml"
@@ -1077,8 +1077,8 @@ configure_existing() (
 )
 
 connection_uri() {
-  local value="${1:-$PASSWORD}" suffix="${2:-}"
-  printf 'hysteria2://%s@%s:%s/?sni=%s#hy2%s\n' "$value" "$DOMAIN" "$PORT" "$DOMAIN" "$suffix"
+  local value="${1:-$PASSWORD}"
+  printf 'hysteria2://%s@%s:%s/?sni=%s#%s\n' "$value" "$DOMAIN" "$PORT" "$DOMAIN" "$DOMAIN"
 }
 
 export_connections() {
@@ -1091,7 +1091,7 @@ export_connections() {
     ((index+=1))
     suffix=""
     if ((index > 1)); then suffix="-$index"; fi
-    uri="$(connection_uri "$value" "$suffix")"
+    uri="$(connection_uri "$value")"
     png="$base$suffix.png"
     title="密码 $index"
     if [[ "$value" == "$GENERATED_PASSWORD" ]]; then title+="（自动生成）"; fi
